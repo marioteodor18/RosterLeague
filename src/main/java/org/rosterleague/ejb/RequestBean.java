@@ -14,7 +14,11 @@ package org.rosterleague.ejb;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Random;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -512,9 +516,146 @@ public class RequestBean implements Request, Serializable {
 
     @Override
     public void clearAllEntities() {
+        em.createQuery("DELETE FROM Match").executeUpdate();
         em.createQuery("DELETE FROM Player").executeUpdate();
         em.createQuery("DELETE FROM Team").executeUpdate();
         em.createQuery("DELETE FROM League").executeUpdate();
+    }
+
+    @Override
+    public List<MatchDetails> playLeagueMatches(String leagueId, List<String> teamIds) {
+        logger.info("playLeagueMatches");
+        try {
+            League league = em.find(League.class, leagueId);
+            List<Team> teams = new ArrayList<>();
+            for (String teamId : teamIds) {
+                Team team = em.find(Team.class, teamId);
+                League oldLeague = team.getLeague();
+                if (oldLeague != null && !oldLeague.getId().equals(league.getId())) {
+                    oldLeague.dropTeam(team);
+                }
+                team.setLeague(league);
+                if (!league.getTeams().contains(team)) {
+                    league.addTeam(team);
+                }
+                teams.add(team);
+            }
+
+            Random random = new Random();
+            List<MatchDetails> results = new ArrayList<>();
+            for (int i = 0; i < teams.size(); i++) {
+                for (int j = i + 1; j < teams.size(); j++) {
+                    Team teamA = teams.get(i);
+                    Team teamB = teams.get(j);
+                    int scoreA = random.nextInt(6);
+                    int scoreB = random.nextInt(6);
+                    int pointsA;
+                    int pointsB;
+                    if (scoreA > scoreB) {
+                        pointsA = 3;
+                        pointsB = 0;
+                    } else if (scoreA < scoreB) {
+                        pointsA = 0;
+                        pointsB = 3;
+                    } else {
+                        pointsA = 1;
+                        pointsB = 1;
+                    }
+
+                    Match match = new Match(league, teamA, teamB, scoreA, scoreB, pointsA, pointsB);
+                    em.persist(match);
+
+                    results.add(new MatchDetails(
+                            league.getName(),
+                            teamA.getId(), teamA.getName(),
+                            teamB.getId(), teamB.getName(),
+                            scoreA, scoreB, pointsA, pointsB
+                    ));
+                }
+            }
+            return results;
+        } catch (Exception ex) {
+            throw new EJBException(ex);
+        }
+    }
+
+    @Override
+    public List<StandingDetails> calculateStandingsAndReward(String leagueId, List<String> teamIds) {
+        logger.info("calculateStandingsAndReward");
+        try {
+            League league = em.find(League.class, leagueId);
+            TypedQuery<Match> query = em.createQuery(
+                    "SELECT m FROM Match m WHERE m.league.id = :leagueId", Match.class);
+            query.setParameter("leagueId", leagueId);
+            List<Match> matches = query.getResultList();
+
+            Map<String, Integer> pointsMap = new HashMap<>();
+            Map<String, Integer> goalDiffMap = new HashMap<>();
+            Map<String, Integer> goalsForMap = new HashMap<>();
+            Map<String, Team> teamMap = new HashMap<>();
+
+            for (String teamId : teamIds) {
+                Team team = em.find(Team.class, teamId);
+                teamMap.put(teamId, team);
+                pointsMap.put(teamId, 0);
+                goalDiffMap.put(teamId, 0);
+                goalsForMap.put(teamId, 0);
+            }
+
+            for (Match m : matches) {
+                String idA = m.getTeamA().getId();
+                String idB = m.getTeamB().getId();
+                if (pointsMap.containsKey(idA)) {
+                    pointsMap.put(idA, pointsMap.get(idA) + m.getPointsA());
+                    goalDiffMap.put(idA, goalDiffMap.get(idA) + (m.getScoreA() - m.getScoreB()));
+                    goalsForMap.put(idA, goalsForMap.get(idA) + m.getScoreA());
+                }
+                if (pointsMap.containsKey(idB)) {
+                    pointsMap.put(idB, pointsMap.get(idB) + m.getPointsB());
+                    goalDiffMap.put(idB, goalDiffMap.get(idB) + (m.getScoreB() - m.getScoreA()));
+                    goalsForMap.put(idB, goalsForMap.get(idB) + m.getScoreB());
+                }
+            }
+
+            List<String> rankedIds = new ArrayList<>(teamIds);
+            rankedIds.sort(Comparator
+                    .comparingInt((String id) -> pointsMap.get(id)).reversed()
+                    .thenComparing(Comparator.comparingInt((String id) -> goalDiffMap.get(id)).reversed())
+                    .thenComparing(Comparator.comparingInt((String id) -> goalsForMap.get(id)).reversed())
+                    .thenComparing(id -> teamMap.get(id).getName()));
+
+            double[] bonuses = {30000.0, 20000.0, 10000.0};
+            List<StandingDetails> standings = new ArrayList<>();
+
+            for (int i = 0; i < rankedIds.size(); i++) {
+                String teamId = rankedIds.get(i);
+                Team team = teamMap.get(teamId);
+                if (i < bonuses.length) {
+                    double bonus = bonuses[i];
+                    for (Player player : team.getPlayers()) {
+                        player.setSalary(player.getSalary() + bonus);
+                    }
+                }
+
+                List<Player> sortedPlayers = new ArrayList<>(team.getPlayers());
+                sortedPlayers.sort(Comparator.comparingInt(p -> {
+                    String digits = p.getName().replaceAll("\\D+", "");
+                    return digits.isEmpty() ? 0 : Integer.parseInt(digits);
+                }));
+
+                standings.add(new StandingDetails(
+                        league.getName(),
+                        i + 1,
+                        team.getId(),
+                        team.getName(),
+                        pointsMap.get(teamId),
+                        copyPlayersToDetails(sortedPlayers)
+                ));
+            }
+            return standings;
+        } catch (Exception ex) {
+            throw new EJBException(ex);
+        }
     }
 
     private List<PlayerDetails> copyPlayersToDetails(List<Player> players) {
